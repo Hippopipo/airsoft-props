@@ -67,6 +67,10 @@ const unsigned int BEEP_DURATION_WRONG_MS = 200;
 // After a wrong code the message stays up and the keypad is locked this long.
 const unsigned long WRONG_CODE_COOLDOWN_MS = 3000;
 
+// After the right disarming code everything freezes this long (screen, LEDs,
+// sound) before the defused screen and chirp, for suspense.
+const unsigned long DEFUSE_FREEZE_MS = 3000;
+
 // The defused screen blinks a full row of blocks three times; each phase
 // lines up with one step of SEQ_DEFUSED.
 const unsigned long DEFUSE_BLINK_MS = 120;
@@ -76,11 +80,22 @@ const unsigned long DEFUSE_BLINK_MS = 120;
 const unsigned long RESET_HOLD_MS = 2000;
 const unsigned long HOLD_HINT_MS = 2000;
 
+// The explosion is a garbled rumble of random low pitches. A piezo has no
+// volume control, so it fades out over its last NOISE_FADE_MS by leaving
+// more and more steps silent. After an explosion or a defusal, three fast
+// beeps every REMINDER_INTERVAL_MS remind players that the round is over,
+// until the bomb is reset.
+const unsigned long EXPLOSION_MS = 10000;
+const unsigned long NOISE_FADE_MS = 7000;
+const unsigned long NOISE_STEP_MS = 12;
+const unsigned long REMINDER_INTERVAL_MS = 10000;
+
 struct Note { uint16_t freq; uint16_t ms; };
 const uint16_t NOISE = 1; // random low rumble: the closest a piezo gets to a boom
 const Note SEQ_PLANTED[]   = {{2900, 90}, {0, 70}, {2900, 90}};
-const Note SEQ_DEFUSED[]   = {{1800, 120}, {0, 120}, {2400, 120}, {0, 120}, {3200, 300}};
-const Note SEQ_EXPLOSION[] = {{NOISE, 1600}};
+const Note SEQ_DEFUSED[]   = {{1800, 120}, {0, 120}, {2400, 120}, {0, 120}, {3200, 520}};
+const Note SEQ_EXPLOSION[] = {{NOISE, EXPLOSION_MS}};
+const Note SEQ_REMINDER[]  = {{3400, 80}, {0, 80}, {3400, 80}, {0, 80}, {3400, 80}};
 
 // The settings screens (admin PIN entry included) close by themselves after
 // this long without a key press.
@@ -150,6 +165,7 @@ enum StrId {
   STR_HOLD_TO_RESET,
   STR_CURRENT_TIME_FMT,
   STR_CURRENT_CODE_FMT,
+  STR_WRONG_PIN,
   STR_COUNT
 };
 
@@ -183,7 +199,8 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "PINs don't match",
     "Hold # to reset",
     "Current: %d s",
-    "Current: %s"
+    "Current: %s",
+    "Wrong PIN!"
   }
 };
 
@@ -207,6 +224,7 @@ char pendingPin[PIN_LEN + 1]; // new PIN awaiting its confirmation entry
 enum AppState {
   STATE_IDLE,
   STATE_ARMED,
+  STATE_DEFUSING, // frozen for DEFUSE_FREEZE_MS before STATE_DEFUSED
   STATE_DEFUSED,
   STATE_EXPLODED,
   // Everything from here on is the settings menu (see updateMenuTimeout).
@@ -232,6 +250,7 @@ unsigned long armedStartMs = 0;
 unsigned long armedRemainingMs = 0;
 unsigned long defusedRemainingMs = 0;
 unsigned long defusedAtMs = 0;
+unsigned long defuseFreezeUntilMs = 0;
 
 char transientMsg[LCD_COLS + 1] = "";
 unsigned long transientUntilMs = 0;
@@ -247,6 +266,7 @@ uint8_t seqLen = 0;
 uint8_t seqIdx = 0;
 unsigned long seqStepEndMs = 0;
 unsigned long nextNoiseMs = 0;
+unsigned long nextReminderMs = 0;
 
 unsigned long lastKeyMs = 0;
 
@@ -304,19 +324,37 @@ void loadSettings() {
 }
 
 // ---------------------------------------------------------------------------
-// LEDs
+// LED and buzzer output
 // ---------------------------------------------------------------------------
 
+void setLeds(bool green, bool red) {
+  digitalWrite(LED_GREEN_PIN, green ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN, red ? HIGH : LOW);
+}
+
+// Plays until buzzerOff() or the next tone.
+void buzzerOn(unsigned int freq) {
+  tone(BUZZER_PIN, freq);
+}
+
+void buzzerFor(unsigned int freq, unsigned int ms) {
+  tone(BUZZER_PIN, freq, ms);
+}
+
+void buzzerOff() {
+  noTone(BUZZER_PIN);
+}
+
 void updateLeds() {
+  if (appState == STATE_DEFUSING) return; // frozen as they were
   bool green = appState != STATE_ARMED;
   bool red = false;
   if (appState == STATE_ARMED) {
     red = finalToneOn || millis() < redFlashUntilMs;
   } else if (appState == STATE_EXPLODED) {
-    red = seq ? (millis() / 50) % 2 : true; // flicker during the blast, then stay lit
+    red = seq ? (millis() / 50) % 2 : true; // flicker during the blast and reminders, otherwise lit
   }
-  digitalWrite(LED_GREEN_PIN, green ? HIGH : LOW);
-  digitalWrite(LED_RED_PIN, red ? HIGH : LOW);
+  setLeds(green, red);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,8 +365,8 @@ void startNote() {
   const Note &n = seq[seqIdx];
   seqStepEndMs = millis() + n.ms;
   nextNoiseMs = 0;
-  if (n.freq == 0) noTone(BUZZER_PIN);
-  else if (n.freq != NOISE) tone(BUZZER_PIN, n.freq);
+  if (n.freq == 0) buzzerOff();
+  else if (n.freq != NOISE) buzzerOn(n.freq);
 }
 
 template <size_t N>
@@ -342,7 +380,7 @@ void playSeq(const Note (&s)[N]) {
 void stopSound() {
   seq = nullptr;
   finalToneOn = false;
-  noTone(BUZZER_PIN);
+  buzzerOff();
 }
 
 void updateSeq() {
@@ -350,20 +388,22 @@ void updateSeq() {
   if (millis() >= seqStepEndMs) {
     if (++seqIdx >= seqLen) {
       seq = nullptr;
-      noTone(BUZZER_PIN);
+      buzzerOff();
       return;
     }
     startNote();
   }
   if (seq[seqIdx].freq == NOISE && millis() >= nextNoiseMs) {
-    tone(BUZZER_PIN, random(60, 260));
-    nextNoiseMs = millis() + 12;
+    unsigned long left = seqStepEndMs - millis();
+    if (left < NOISE_FADE_MS && (unsigned long)random(NOISE_FADE_MS) >= left) buzzerOff();
+    else buzzerOn(random(60, 260));
+    nextNoiseMs = millis() + NOISE_STEP_MS;
   }
 }
 
 // Short one-off beeps; skipped during the final-second tone so it isn't cut off.
 void blip(unsigned int freq, unsigned int ms) {
-  if (!finalToneOn) tone(BUZZER_PIN, freq, ms);
+  if (!finalToneOn) buzzerFor(freq, ms);
 }
 
 // ---------------------------------------------------------------------------
@@ -421,6 +461,13 @@ void enterArmed() {
   playSeq(SEQ_PLANTED);
 }
 
+// The countdown stops where it was; the screen and LEDs keep their last state.
+void enterDefusing() {
+  appState = STATE_DEFUSING;
+  stopSound();
+  defuseFreezeUntilMs = millis() + DEFUSE_FREEZE_MS;
+}
+
 void enterDefused() {
   appState = STATE_DEFUSED;
   resetEntry();
@@ -428,6 +475,7 @@ void enterDefused() {
   defusedAtMs = millis();
   finalToneOn = false;
   playSeq(SEQ_DEFUSED);
+  nextReminderMs = millis() + REMINDER_INTERVAL_MS;
 }
 
 void enterExploded() {
@@ -436,6 +484,13 @@ void enterExploded() {
   transientMsg[0] = '\0';
   finalToneOn = false;
   playSeq(SEQ_EXPLOSION);
+  nextReminderMs = millis() + EXPLOSION_MS + REMINDER_INTERVAL_MS;
+}
+
+void updateReminder() {
+  if (millis() < nextReminderMs) return;
+  playSeq(SEQ_REMINDER);
+  nextReminderMs = millis() + REMINDER_INTERVAL_MS;
 }
 
 void enterAdminGate(AppState from) {
@@ -491,13 +546,13 @@ void updateArmed() {
     if (!finalToneOn) {
       seq = nullptr;
       finalToneOn = true;
-      tone(BUZZER_PIN, FINAL_TONE_FREQ);
+      buzzerOn(FINAL_TONE_FREQ);
     }
     return;
   }
 
   if (millis() >= nextTickBeepMs) {
-    tone(BUZZER_PIN, BEEP_FREQ_TICK, BEEP_DURATION_TICK_MS);
+    buzzerFor(BEEP_FREQ_TICK, BEEP_DURATION_TICK_MS);
     redFlashUntilMs = millis() + RED_FLASH_MS;
     unsigned long interval = TICK_INTERVAL_END_MS +
         (TICK_INTERVAL_START_MS - TICK_INTERVAL_END_MS) * armedRemainingMs / countdownDurationMs;
@@ -639,7 +694,7 @@ void renderEnterAdminPin() {
   putLine(0, tr(STR_ENTER_PIN));
   char masked[PIN_LEN + 1];
   maskedEntry(masked, sizeof(masked));
-  putLine(1, masked);
+  putLine(1, transientActive() ? transientMsg : masked);
   putLine(2, "");
   putLine(3, tr(STR_HINT_PIN_CONFIRM_BACK));
 }
@@ -685,7 +740,8 @@ void render() {
   switch (appState) {
     case STATE_IDLE:              renderIdle();                                        break;
     case STATE_ARMED:             renderArmed();                                       break;
-    case STATE_DEFUSED:           renderDefused();                                     break;
+    case STATE_DEFUSING:          /* frozen: keeps the last frame */                   break;
+    case STATE_DEFUSED:           renderDefused();                                    break;
     case STATE_EXPLODED:          renderExploded();                                    break;
     case STATE_ENTER_ADMIN_PIN:   renderEnterAdminPin();                               break;
     case STATE_MENU:              renderMenu();                                        break;
@@ -733,7 +789,7 @@ void handleKey(char key) {
         bool ok = entryLen == CODE_LEN && strcmp(entryBuffer, armed ? defuseCode : armCode) == 0;
         resetEntry();
         if (ok && armed) {
-          enterDefused();
+          enterDefusing();
         } else if (ok) {
           enterArmed();
         } else {
@@ -747,21 +803,31 @@ void handleKey(char key) {
       break;
     }
 
+    case STATE_DEFUSING: // the keypad is frozen along with everything else
+      break;
+
     case STATE_DEFUSED:
     case STATE_EXPLODED:
       if (key == '*') enterAdminGate(appState);
       else if (key == '#') startResetHold();
       break;
 
+    // A wrong PIN stays on this screen with a message, so a typo can be retried.
     case STATE_ENTER_ADMIN_PIN:
       if (isdigit(key)) {
+        transientMsg[0] = '\0'; // typing again clears "Wrong PIN!"
         appendDigit(key, PIN_LEN);
       } else if (key == '#') {
         bool ok = entryLen == PIN_LEN && strcmp(entryBuffer, adminPin) == 0;
         resetEntry();
-        if (!ok) blip(BEEP_FREQ_WRONG, BEEP_DURATION_WRONG_MS);
-        appState = ok ? STATE_MENU : returnState;
+        if (ok) {
+          appState = STATE_MENU;
+        } else {
+          blip(BEEP_FREQ_WRONG, BEEP_DURATION_WRONG_MS);
+          showTransient(tr(STR_WRONG_PIN));
+        }
       } else if (key == '*') {
+        transientMsg[0] = '\0';
         resetEntry();
         appState = returnState;
       }
@@ -880,6 +946,8 @@ void loop() {
   updateResetHold();
 
   if (appState == STATE_ARMED) updateArmed();
+  else if (appState == STATE_DEFUSING && millis() >= defuseFreezeUntilMs) enterDefused();
+  else if (appState == STATE_DEFUSED || appState == STATE_EXPLODED) updateReminder();
   updateSeq();
   updateLeds();
   updateTransient();
