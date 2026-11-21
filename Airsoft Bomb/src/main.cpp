@@ -13,7 +13,8 @@
 const uint8_t LED_RED_PIN = 2;
 const uint8_t LED_GREEN_PIN = 3;
 
-// Passive buzzer (driven with tone())
+// Four passive piezo buzzers in parallel, driven with tone() through one
+// 100 Ω resistor that keeps the pin's current spikes low.
 const uint8_t BUZZER_PIN = 9;
 
 // 4x4 matrix keypad
@@ -34,6 +35,12 @@ byte keypadColPins[KEYPAD_COLS] = {8, 10, 11, 12};
 const uint8_t LCD_I2C_ADDR = 0x27;
 const uint8_t LCD_COLS = 20;
 const uint8_t LCD_ROWS = 4;
+
+// MPU-6050 accelerometer (GY-521 board) on the same I2C bus as the LCD: SDA
+// to A4 and SCL to A5 (the same signals as the SDA/SCL header), VCC to 5V,
+// GND to GND. AD0 left unconnected gives address 0x68; XDA, XCL and INT
+// aren't used. Without the sensor the movement alarm is simply off.
+const uint8_t MPU_I2C_ADDR = 0x68;
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -97,6 +104,19 @@ const Note SEQ_DEFUSED[]   = {{1800, 120}, {0, 120}, {2400, 120}, {0, 120}, {320
 const Note SEQ_EXPLOSION[] = {{NOISE, EXPLOSION_MS}};
 const Note SEQ_REMINDER[]  = {{3400, 80}, {0, 80}, {3400, 80}, {0, 80}, {3400, 80}};
 
+// Movement alarm: while the bomb is disarmed, it has to keep being carried.
+// If it lies still, a bar fills along the screen and it beeps every
+// "move alarm" seconds (a menu setting, 0 = off) until it's moved again.
+// The sensor is read every MOTION_SAMPLE_MS; it counts as moved when an axis
+// changes by more than MOTION_JOLT between readings (a bump) or drifts more
+// than MOTION_TILT from where it last settled (a slow tilt). 16384 = 1 g.
+const int MAX_STILL_ALARM_SECONDS = 600;
+const int DEFAULT_STILL_ALARM_SECONDS = 0;
+const unsigned long MOTION_SAMPLE_MS = 50;
+const long MOTION_JOLT = 600;  // about 0.04 g
+const long MOTION_TILT = 1600; // about 0.1 g
+const Note SEQ_STILL_ALARM[] = {{1200, 200}, {0, 80}, {1200, 200}};
+
 // The settings screens (admin PIN entry included) close by themselves after
 // this long without a key press.
 const unsigned long MENU_TIMEOUT_MS = 15000;
@@ -113,7 +133,8 @@ const int EEPROM_COUNTDOWN_ADDR = 1;   // 2 bytes: uint16_t seconds
 const int EEPROM_ARM_CODE_ADDR = 3;    // 6 bytes
 const int EEPROM_DEFUSE_CODE_ADDR = 9; // 6 bytes
 const int EEPROM_ADMIN_PIN_ADDR = 15;  // 4 bytes
-                                       // byte 19 onwards is free (e.g. for a saved language)
+const int EEPROM_STILL_ALARM_ADDR = 19; // 2 bytes: uint16_t seconds
+                                        // byte 21 onwards is free (e.g. for a saved language)
 
 // ---------------------------------------------------------------------------
 // On-screen text
@@ -129,7 +150,7 @@ const int EEPROM_ADMIN_PIN_ADDR = 15;  // 4 bytes
 // letters such as ä, ö, é or ß won't display; they'd need custom characters
 // made with lcd.createChar() (8 slots at most).
 // To switch language from the settings menu instead, add a menu entry that
-// changes currentLang and save it to EEPROM byte 19.
+// changes currentLang and save it to EEPROM byte 21.
 // ---------------------------------------------------------------------------
 
 enum Lang { LANG_EN, LANG_COUNT };
@@ -166,6 +187,9 @@ enum StrId {
   STR_CURRENT_TIME_FMT,
   STR_CURRENT_CODE_FMT,
   STR_WRONG_PIN,
+  STR_SET_STILL_TITLE,
+  STR_NO_SENSOR,
+  STR_CURRENT_OFF,
   STR_COUNT
 };
 
@@ -185,7 +209,7 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "1) Timer  2) PIN",
     "3) Arming code",
     "4) Disarming code",
-    "# or * = Exit",
+    "5) Move alarm #=Exit",
     "Set timer (seconds)",
     "Valid range: %d-%d",
     "# = Save  * = Cancel",
@@ -200,7 +224,10 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "Hold # to reset",
     "Current: %d s",
     "Current: %s",
-    "Wrong PIN!"
+    "Wrong PIN!",
+    "Move alarm (0 = off)",
+    "No motion sensor!",
+    "Current: off"
   }
 };
 
@@ -216,6 +243,7 @@ LiquidCrystal_I2C lcd(LCD_I2C_ADDR, LCD_COLS, LCD_ROWS);
 Keypad keypad = Keypad(makeKeymap(keypadKeys), keypadRowPins, keypadColPins, KEYPAD_ROWS, KEYPAD_COLS);
 
 unsigned long countdownDurationMs;
+uint16_t stillAlarmSeconds; // 0 = movement alarm off
 char armCode[CODE_LEN + 1];
 char defuseCode[CODE_LEN + 1];
 char adminPin[PIN_LEN + 1];
@@ -234,7 +262,8 @@ enum AppState {
   STATE_SET_ADMIN_PIN,
   STATE_CONFIRM_ADMIN_PIN,
   STATE_SET_ARM_CODE,
-  STATE_SET_DEFUSE_CODE
+  STATE_SET_DEFUSE_CODE,
+  STATE_SET_STILL_ALARM
 };
 
 AppState appState = STATE_IDLE;
@@ -270,6 +299,12 @@ unsigned long nextReminderMs = 0;
 
 unsigned long lastKeyMs = 0;
 
+bool mpuOk = false;           // sensor answered at startup
+int16_t prevAccel[3];         // last reading
+int16_t restAccel[3];         // reading where it last settled
+unsigned long nextMotionSampleMs = 0;
+unsigned long stillBarStartMs = 0; // when the bar started filling towards the next beep
+
 // What the screen should show vs. what it currently shows. Only the
 // characters that differ are sent, since a full 4-line rewrite over I2C
 // blocks for ~0.1 s and would make the countdown animation stutter.
@@ -291,6 +326,7 @@ void saveSettings() {
   saveCode(EEPROM_ARM_CODE_ADDR, armCode, CODE_LEN);
   saveCode(EEPROM_DEFUSE_CODE_ADDR, defuseCode, CODE_LEN);
   saveCode(EEPROM_ADMIN_PIN_ADDR, adminPin, PIN_LEN);
+  EEPROM.put(EEPROM_STILL_ALARM_ADDR, stillAlarmSeconds);
 }
 
 void loadCode(int addr, char *code, uint8_t len, const char *fallback) {
@@ -304,6 +340,7 @@ void loadCode(int addr, char *code, uint8_t len, const char *fallback) {
 void loadSettings() {
   if (EEPROM.read(EEPROM_MAGIC_ADDR) != EEPROM_MAGIC_VAL) {
     countdownDurationMs = DEFAULT_COUNTDOWN_SECONDS * 1000UL;
+    stillAlarmSeconds = DEFAULT_STILL_ALARM_SECONDS;
     memcpy(armCode, DEFAULT_ARM_CODE, CODE_LEN + 1);
     memcpy(defuseCode, DEFAULT_DEFUSE_CODE, CODE_LEN + 1);
     memcpy(adminPin, DEFAULT_ADMIN_PIN, PIN_LEN + 1);
@@ -317,6 +354,10 @@ void loadSettings() {
     seconds = DEFAULT_COUNTDOWN_SECONDS;
   }
   countdownDurationMs = (unsigned long)seconds * 1000UL;
+
+  // Added after the first layout, so older boards read 0xFFFF here: default.
+  EEPROM.get(EEPROM_STILL_ALARM_ADDR, stillAlarmSeconds);
+  if (stillAlarmSeconds > MAX_STILL_ALARM_SECONDS) stillAlarmSeconds = DEFAULT_STILL_ALARM_SECONDS;
 
   loadCode(EEPROM_ARM_CODE_ADDR, armCode, CODE_LEN, DEFAULT_ARM_CODE);
   loadCode(EEPROM_DEFUSE_CODE_ADDR, defuseCode, CODE_LEN, DEFAULT_DEFUSE_CODE);
@@ -573,6 +614,78 @@ uint8_t pendulumPos() {
 }
 
 // ---------------------------------------------------------------------------
+// Movement alarm (MPU-6050)
+// ---------------------------------------------------------------------------
+
+void mpuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_I2C_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+bool readAccel(int16_t a[3]) {
+  Wire.beginTransmission(MPU_I2C_ADDR);
+  Wire.write(0x3B); // ACCEL_XOUT_H, followed by Y and Z
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MPU_I2C_ADDR, (uint8_t)6) != 6) return false;
+  for (uint8_t i = 0; i < 3; i++) {
+    uint8_t hi = Wire.read();
+    a[i] = (int16_t)(hi << 8 | Wire.read());
+  }
+  return true;
+}
+
+void initMpu() {
+  Wire.beginTransmission(MPU_I2C_ADDR);
+  mpuOk = Wire.endTransmission() == 0;
+  if (!mpuOk) return;
+  mpuWrite(0x6B, 0x00); // PWR_MGMT_1: wake up
+  mpuWrite(0x1A, 0x03); // CONFIG: ~44 Hz low-pass filter against vibration noise
+  mpuWrite(0x1C, 0x00); // ACCEL_CONFIG: ±2 g
+  delay(50);
+  mpuOk = readAccel(prevAccel);
+  memcpy(restAccel, prevAccel, sizeof(restAccel));
+}
+
+bool stillAlarmOn() {
+  return mpuOk && stillAlarmSeconds > 0 && appState == STATE_IDLE;
+}
+
+// A failed reading counts as movement, so a loose wire can't set off the alarm.
+bool sampleMoved() {
+  int16_t a[3];
+  if (!readAccel(a)) return true;
+  bool moved = false;
+  for (uint8_t i = 0; i < 3; i++) {
+    long jolt = labs((long)a[i] - prevAccel[i]);
+    long tilt = labs((long)a[i] - restAccel[i]);
+    if (jolt > MOTION_JOLT || tilt > MOTION_TILT) moved = true;
+  }
+  memcpy(prevAccel, a, sizeof(prevAccel));
+  if (moved) memcpy(restAccel, a, sizeof(restAccel));
+  return moved;
+}
+
+// The bar starts over whenever the bomb moves, and also outside the disarmed
+// screen, so it always starts empty when the bomb is back to disarmed.
+void updateStillAlarm() {
+  unsigned long now = millis();
+  if (!stillAlarmOn()) {
+    stillBarStartMs = now;
+    return;
+  }
+  if (now >= nextMotionSampleMs) {
+    nextMotionSampleMs = now + MOTION_SAMPLE_MS;
+    if (sampleMoved()) stillBarStartMs = now;
+  }
+  if (now - stillBarStartMs >= stillAlarmSeconds * 1000UL) {
+    playSeq(SEQ_STILL_ALARM);
+    stillBarStartMs = now;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // LCD rendering
 // ---------------------------------------------------------------------------
 
@@ -640,7 +753,13 @@ void codeEntryLine(uint8_t row, StrId prompt) {
 void renderIdle() {
   putLine(0, tr(STR_TITLE_DISARMED), true);
   codeEntryLine(1, STR_ENTER_ARM_CODE);
-  putLine(2, "");
+  fillLine(2, ' ');
+  if (stillAlarmOn()) {
+    unsigned long periodMs = stillAlarmSeconds * 1000UL;
+    unsigned long still = millis() - stillBarStartMs;
+    if (still > periodMs) still = periodMs;
+    memset(frame[2], BLOCK, still * LCD_COLS / periodMs);
+  }
   putLine(3, tr(STR_HINT_SETTINGS));
 }
 
@@ -706,17 +825,24 @@ void renderMenu() {
   putLine(3, tr(STR_MENU_LINE3));
 }
 
-void renderSetTime() {
-  putLine(0, tr(STR_SET_TIME_TITLE));
-  char range[LCD_COLS + 1];
-  snprintf(range, sizeof(range), tr(STR_RANGE_FMT), MIN_COUNTDOWN_SECONDS, MAX_COUNTDOWN_SECONDS);
-  putLine(1, range);
+// The countdown and movement alarm screens: a number of seconds in a range.
+void renderSetSeconds(StrId title, int lo, int hi, int current) {
+  putLine(0, tr(title));
+  if (appState == STATE_SET_STILL_ALARM && !mpuOk) {
+    putLine(1, tr(STR_NO_SENSOR));
+  } else {
+    char range[LCD_COLS + 1];
+    snprintf(range, sizeof(range), tr(STR_RANGE_FMT), lo, hi);
+    putLine(1, range);
+  }
   if (entryLen > 0) {
     putLine(2, entryBuffer);
+  } else if (current == 0) {
+    putLine(2, tr(STR_CURRENT_OFF));
   } else {
-    char current[LCD_COLS + 1];
-    snprintf(current, sizeof(current), tr(STR_CURRENT_TIME_FMT), (int)(countdownDurationMs / 1000UL));
-    putLine(2, current);
+    char line[LCD_COLS + 1];
+    snprintf(line, sizeof(line), tr(STR_CURRENT_TIME_FMT), current);
+    putLine(2, line);
   }
   putLine(3, tr(STR_HINT_SAVE_CANCEL));
 }
@@ -745,7 +871,13 @@ void render() {
     case STATE_EXPLODED:          renderExploded();                                    break;
     case STATE_ENTER_ADMIN_PIN:   renderEnterAdminPin();                               break;
     case STATE_MENU:              renderMenu();                                        break;
-    case STATE_SET_TIME:          renderSetTime();                                     break;
+    case STATE_SET_TIME:
+      renderSetSeconds(STR_SET_TIME_TITLE, MIN_COUNTDOWN_SECONDS, MAX_COUNTDOWN_SECONDS,
+                       (int)(countdownDurationMs / 1000UL));
+      break;
+    case STATE_SET_STILL_ALARM:
+      renderSetSeconds(STR_SET_STILL_TITLE, 0, MAX_STILL_ALARM_SECONDS, stillAlarmSeconds);
+      break;
     case STATE_SET_ADMIN_PIN:
       renderSetCode(STR_SET_PIN_TITLE, STR_ENTER_4_DIGITS, STR_HINT_PIN_CONFIRM_BACK);
       break;
@@ -842,6 +974,8 @@ void handleKey(char key) {
         openSetting(STATE_SET_ARM_CODE);
       } else if (key == '4') {
         openSetting(STATE_SET_DEFUSE_CODE);
+      } else if (key == '5') {
+        openSetting(STATE_SET_STILL_ALARM);
       } else if (key == '#' || key == '*') {
         saveSettings();
         enterIdle();
@@ -850,14 +984,19 @@ void handleKey(char key) {
 
     // An invalid entry beeps and is cleared to try again; * leaves unchanged.
     case STATE_SET_TIME:
+    case STATE_SET_STILL_ALARM:
       if (isdigit(key)) {
         appendDigit(key, 3);
       } else if (key == '*') {
         openSetting(STATE_MENU);
       } else if (key == '#') {
+        bool alarm = appState == STATE_SET_STILL_ALARM;
+        int lo = alarm ? 0 : MIN_COUNTDOWN_SECONDS;
+        int hi = alarm ? MAX_STILL_ALARM_SECONDS : MAX_COUNTDOWN_SECONDS;
         int seconds = atoi(entryBuffer);
-        if (entryLen > 0 && seconds >= MIN_COUNTDOWN_SECONDS && seconds <= MAX_COUNTDOWN_SECONDS) {
-          countdownDurationMs = (unsigned long)seconds * 1000UL;
+        if (entryLen > 0 && seconds >= lo && seconds <= hi) {
+          if (alarm) stillAlarmSeconds = seconds;
+          else countdownDurationMs = (unsigned long)seconds * 1000UL;
           openSetting(STATE_MENU);
         } else {
           rejectEntry();
@@ -933,6 +1072,7 @@ void setup() {
   lcd.init();
   lcd.backlight();
   invalidateLcd();
+  initMpu();
 
   enterIdle();
 }
@@ -948,6 +1088,7 @@ void loop() {
   if (appState == STATE_ARMED) updateArmed();
   else if (appState == STATE_DEFUSING && millis() >= defuseFreezeUntilMs) enterDefused();
   else if (appState == STATE_DEFUSED || appState == STATE_EXPLODED) updateReminder();
+  updateStillAlarm();
   updateSeq();
   updateLeds();
   updateTransient();
