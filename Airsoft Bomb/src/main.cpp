@@ -42,6 +42,12 @@ const uint8_t LCD_ROWS = 4;
 // aren't used. Without the sensor the movement alarm is simply off.
 const uint8_t MPU_I2C_ADDR = 0x68;
 
+// Keypad switch: an on/off toggle between this pin and GND (no resistor, the
+// internal pull-up is used). The keypad only works while the switch is on
+// (closed). Without a switch fitted the keypad is locked, so for bench tests
+// put a jumper wire from this pin to GND.
+const uint8_t KEYPAD_SWITCH_PIN = A0;
+
 // ---------------------------------------------------------------------------
 // Tunables
 // ---------------------------------------------------------------------------
@@ -70,6 +76,8 @@ const unsigned int KEY_CLICK_FREQ = 1800;   // keypad press while arming/disarmi
 const unsigned int KEY_CLICK_MS = 35;
 const unsigned int BEEP_FREQ_WRONG = 300;
 const unsigned int BEEP_DURATION_WRONG_MS = 200;
+const unsigned int KEY_LOCKED_BEEP_MS = 60;           // a key pressed with the switch off
+const unsigned long KEYPAD_SWITCH_DEBOUNCE_MS = 30;
 
 // After a wrong code the message stays up and the keypad is locked this long.
 const unsigned long WRONG_CODE_COOLDOWN_MS = 3000;
@@ -190,6 +198,7 @@ enum StrId {
   STR_SET_STILL_TITLE,
   STR_NO_SENSOR,
   STR_CURRENT_OFF,
+  STR_KEYPAD_LOCKED,
   STR_COUNT
 };
 
@@ -227,7 +236,8 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "Wrong PIN!",
     "Move alarm (0 = off)",
     "No motion sensor!",
-    "Current: off"
+    "Current: off",
+    "Flip switch for keys"
   }
 };
 
@@ -298,6 +308,10 @@ unsigned long nextNoiseMs = 0;
 unsigned long nextReminderMs = 0;
 
 unsigned long lastKeyMs = 0;
+
+bool keypadOn = false;               // debounced keypad switch state
+bool keypadSwitchRaw = false;
+unsigned long keypadSwitchChangedMs = 0;
 
 bool mpuOk = false;           // sensor answered at startup
 int16_t prevAccel[3];         // last reading
@@ -740,6 +754,8 @@ void maskedEntry(char *out, size_t outSize) {
 void codeEntryLine(uint8_t row, StrId prompt) {
   if (transientActive()) {
     putLine(row, transientMsg, true);
+  } else if (!keypadOn) {
+    putLine(row, tr(STR_KEYPAD_LOCKED), true);
   } else if (entryLen == 0) {
     putLine(row, tr(prompt), true);
   } else {
@@ -786,7 +802,7 @@ void endScreenHintLine() {
   } else if (transientActive()) {
     putLine(3, transientMsg);
   } else {
-    putLine(3, tr(STR_HINT_SETTINGS_RESET));
+    putLine(3, tr(keypadOn ? STR_HINT_SETTINGS_RESET : STR_KEYPAD_LOCKED));
   }
 }
 
@@ -907,7 +923,28 @@ void rejectEntry() {
   resetEntry();
 }
 
+// Reads the keypad switch, ignoring contact bounce. Switching it off drops a
+// half-typed code and a # hold in progress.
+void updateKeypadSwitch() {
+  bool raw = digitalRead(KEYPAD_SWITCH_PIN) == LOW;
+  if (raw != keypadSwitchRaw) {
+    keypadSwitchRaw = raw;
+    keypadSwitchChangedMs = millis();
+  }
+  if (raw == keypadOn || millis() - keypadSwitchChangedMs < KEYPAD_SWITCH_DEBOUNCE_MS) return;
+  keypadOn = raw;
+  if (!keypadOn) {
+    resetEntry();
+    resetHolding = false;
+  }
+}
+
 void handleKey(char key) {
+  // With the switch off, a key only gives a short low beep.
+  if (!keypadOn) {
+    blip(BEEP_FREQ_WRONG, KEY_LOCKED_BEEP_MS);
+    return;
+  }
   // After a wrong code the keypad stays locked until the message clears.
   if ((appState == STATE_IDLE || appState == STATE_ARMED) && transientActive()) return;
 
@@ -1065,6 +1102,8 @@ void setup() {
   pinMode(LED_RED_PIN, OUTPUT);
   pinMode(LED_GREEN_PIN, OUTPUT);
   pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(KEYPAD_SWITCH_PIN, INPUT_PULLUP);
+  keypadOn = keypadSwitchRaw = digitalRead(KEYPAD_SWITCH_PIN) == LOW;
 
   loadSettings();
 
@@ -1078,6 +1117,7 @@ void setup() {
 }
 
 void loop() {
+  updateKeypadSwitch();
   char key = keypad.getKey();
   if (key) {
     lastKeyMs = millis();
