@@ -43,9 +43,10 @@ const uint8_t LCD_ROWS = 4;
 const uint8_t MPU_I2C_ADDR = 0x68;
 
 // Keypad switch: an on/off toggle between this pin and GND (no resistor, the
-// internal pull-up is used). The keypad only works while the switch is on
-// (closed). Without a switch fitted the keypad is locked, so for bench tests
-// put a jumper wire from this pin to GND.
+// internal pull-up is used). Arming and disarming codes can only be typed
+// while the switch is on (closed); settings and the reset after a round
+// work either way. Without a switch fitted codes are locked, so for bench
+// tests put a jumper wire from this pin to GND.
 const uint8_t KEYPAD_SWITCH_PIN = A0;
 
 // ---------------------------------------------------------------------------
@@ -76,7 +77,7 @@ const unsigned int KEY_CLICK_FREQ = 1800;   // keypad press while arming/disarmi
 const unsigned int KEY_CLICK_MS = 35;
 const unsigned int BEEP_FREQ_WRONG = 300;
 const unsigned int BEEP_DURATION_WRONG_MS = 200;
-const unsigned int KEY_LOCKED_BEEP_MS = 60;           // a key pressed with the switch off
+const unsigned int KEY_LOCKED_BEEP_MS = 60;           // a code key pressed with the switch off
 const unsigned long KEYPAD_SWITCH_DEBOUNCE_MS = 30;
 
 // After a wrong code the message stays up and the keypad is locked this long.
@@ -142,7 +143,8 @@ const int EEPROM_ARM_CODE_ADDR = 3;    // 6 bytes
 const int EEPROM_DEFUSE_CODE_ADDR = 9; // 6 bytes
 const int EEPROM_ADMIN_PIN_ADDR = 15;  // 4 bytes
 const int EEPROM_STILL_ALARM_ADDR = 19; // 2 bytes: uint16_t seconds
-                                        // byte 21 onwards is free (e.g. for a saved language)
+const int EEPROM_LANG_ADDR = 21;        // 1 byte: Lang
+                                        // byte 22 onwards is free
 
 // ---------------------------------------------------------------------------
 // On-screen text
@@ -153,15 +155,16 @@ const int EEPROM_STILL_ALARM_ADDR = 19; // 2 bytes: uint16_t seconds
 //   2. Add a matching row to STRINGS with one string per StrId, in the same
 //      order as the English row. Each must fit the 20-column display, and
 //      the %d / %s placeholders must stay as they are.
-//   3. Set currentLang to the new language.
-// The LCD's built-in character set is ASCII plus Japanese katakana, so
-// letters such as ä, ö, é or ß won't display; they'd need custom characters
-// made with lcd.createChar() (8 slots at most).
-// To switch language from the settings menu instead, add a menu entry that
-// changes currentLang and save it to EEPROM byte 21.
+// Menu item 6 steps through the languages; the choice is saved to EEPROM.
+// The LCD's built-in character set has ä and ö at their own codes, so write
+// them with AE and OE, e.g. "V" AE AE "r" AE " koodi" for "Väärä koodi".
+// Other accented letters would need custom characters (lcd.createChar()).
 // ---------------------------------------------------------------------------
 
-enum Lang { LANG_EN, LANG_COUNT };
+#define AE "\xE1" // ä in the LCD's character ROM
+#define OE "\xEF" // ö
+
+enum Lang { LANG_EN, LANG_FI, LANG_COUNT };
 Lang currentLang = LANG_EN;
 
 enum StrId {
@@ -216,9 +219,9 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "Enter the admin PIN:",
     "# = OK   * = Back",
     "1) Timer  2) PIN",
-    "3) Arming code",
-    "4) Disarming code",
-    "5) Move alarm #=Exit",
+    "3) Arm  4) Disarm",
+    "5) Move alarm",
+    "6) Language  #=Exit",
     "Set timer (seconds)",
     "Valid range: %d-%d",
     "# = Save  * = Cancel",
@@ -238,6 +241,42 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "No motion sensor!",
     "Current: off",
     "Flip switch for keys"
+  },
+  { // LANG_FI
+    "POMMI EI VIRITETTY",
+    "Sy" OE "t" AE " virityskoodi",
+    "Paina * asetuksiin",
+    "* POMMI VIRITETTY *",
+    "Sy" OE "t" AE " purkukoodi",
+    "** POMMI PURETTU **",
+    "!!!!!! PAM !!!!!!",
+    "Pommi r" AE "j" AE "hti!",
+    "*=Asetukset #=Nollaa",
+    "Anna PIN-koodi:",
+    "# = OK  * = Takaisin",
+    "1) Ajastin  2) PIN",
+    "3) Viritys 4) Purku",
+    "5) Liikevahti",
+    "6) Kieli  #=Poistu",
+    "Aseta ajastin (s)",
+    "Sallittu alue %d-%d",
+    "#=Tallenna  *=Peru",
+    "Uusi virityskoodi:",
+    "Uusi purkukoodi:",
+    "Anna 6 numeroa:",
+    "V" AE AE "r" AE " koodi!",
+    "Uusi PIN-koodi:",
+    "Toista PIN-koodi:",
+    "Anna 4 numeroa:",
+    "Koodit eiv" AE "t t" AE "sm" AE AE,
+    "Pid" AE " # pohjassa",
+    "Nykyinen: %d s",
+    "Nykyinen: %s",
+    "V" AE AE "r" AE " PIN!",
+    "Liikevahti (0=pois)",
+    "Ei liikeanturia!",
+    "Nykyinen: pois",
+    "K" AE AE "nn" AE " kytkin p" AE AE "lle"
   }
 };
 
@@ -341,6 +380,7 @@ void saveSettings() {
   saveCode(EEPROM_DEFUSE_CODE_ADDR, defuseCode, CODE_LEN);
   saveCode(EEPROM_ADMIN_PIN_ADDR, adminPin, PIN_LEN);
   EEPROM.put(EEPROM_STILL_ALARM_ADDR, stillAlarmSeconds);
+  EEPROM.update(EEPROM_LANG_ADDR, (uint8_t)currentLang);
 }
 
 void loadCode(int addr, char *code, uint8_t len, const char *fallback) {
@@ -376,6 +416,9 @@ void loadSettings() {
   loadCode(EEPROM_ARM_CODE_ADDR, armCode, CODE_LEN, DEFAULT_ARM_CODE);
   loadCode(EEPROM_DEFUSE_CODE_ADDR, defuseCode, CODE_LEN, DEFAULT_DEFUSE_CODE);
   loadCode(EEPROM_ADMIN_PIN_ADDR, adminPin, PIN_LEN, DEFAULT_ADMIN_PIN);
+
+  uint8_t lang = EEPROM.read(EEPROM_LANG_ADDR); // 0xFF on older boards: English
+  currentLang = lang < LANG_COUNT ? (Lang)lang : LANG_EN;
 }
 
 // ---------------------------------------------------------------------------
@@ -802,7 +845,7 @@ void endScreenHintLine() {
   } else if (transientActive()) {
     putLine(3, transientMsg);
   } else {
-    putLine(3, tr(keypadOn ? STR_HINT_SETTINGS_RESET : STR_KEYPAD_LOCKED));
+    putLine(3, tr(STR_HINT_SETTINGS_RESET));
   }
 }
 
@@ -923,8 +966,12 @@ void rejectEntry() {
   resetEntry();
 }
 
+bool codeEntryState() {
+  return appState == STATE_IDLE || appState == STATE_ARMED;
+}
+
 // Reads the keypad switch, ignoring contact bounce. Switching it off drops a
-// half-typed code and a # hold in progress.
+// half-typed arming or disarming code.
 void updateKeypadSwitch() {
   bool raw = digitalRead(KEYPAD_SWITCH_PIN) == LOW;
   if (raw != keypadSwitchRaw) {
@@ -933,20 +980,20 @@ void updateKeypadSwitch() {
   }
   if (raw == keypadOn || millis() - keypadSwitchChangedMs < KEYPAD_SWITCH_DEBOUNCE_MS) return;
   keypadOn = raw;
-  if (!keypadOn) {
-    resetEntry();
-    resetHolding = false;
-  }
+  if (!keypadOn && codeEntryState()) resetEntry();
 }
 
 void handleKey(char key) {
-  // With the switch off, a key only gives a short low beep.
-  if (!keypadOn) {
-    blip(BEEP_FREQ_WRONG, KEY_LOCKED_BEEP_MS);
-    return;
+  if (codeEntryState()) {
+    // After a wrong code the keypad stays locked until the message clears.
+    if (transientActive()) return;
+    // With the switch off, code keys only give a short low beep; * still
+    // opens the settings.
+    if (!keypadOn && key != '*') {
+      blip(BEEP_FREQ_WRONG, KEY_LOCKED_BEEP_MS);
+      return;
+    }
   }
-  // After a wrong code the keypad stays locked until the message clears.
-  if ((appState == STATE_IDLE || appState == STATE_ARMED) && transientActive()) return;
 
   switch (appState) {
     case STATE_IDLE:
@@ -1013,6 +1060,8 @@ void handleKey(char key) {
         openSetting(STATE_SET_DEFUSE_CODE);
       } else if (key == '5') {
         openSetting(STATE_SET_STILL_ALARM);
+      } else if (key == '6') {
+        currentLang = (Lang)((currentLang + 1) % LANG_COUNT); // saved on leaving the menu
       } else if (key == '#' || key == '*') {
         saveSettings();
         enterIdle();

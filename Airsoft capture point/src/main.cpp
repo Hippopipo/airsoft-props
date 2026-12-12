@@ -100,7 +100,8 @@ const int EEPROM_MAGIC_ADDR = 0;
 const uint8_t EEPROM_MAGIC_VAL = 0xA7; // change whenever the layout changes; resets to defaults
 const int EEPROM_PIN_ADDR = 1;         // 4 bytes: ASCII digits
 const int EEPROM_SETTINGS_ADDR = 5;    // 2 bytes (uint16_t) per entry of `settings`
-                                       // byte 11 onwards is free (e.g. for a saved language)
+const int EEPROM_LANG_ADDR = 11;       // 1 byte: Lang
+                                       // byte 12 onwards is free
 
 // ---------------------------------------------------------------------------
 // On-screen text
@@ -113,15 +114,16 @@ const int EEPROM_SETTINGS_ADDR = 5;    // 2 bytes (uint16_t) per entry of `setti
 //      the %s / %d / %% placeholders must stay as they are. The scoreboard
 //      shows only the first letter of each team name, so give the teams
 //      names that start with different letters.
-//   3. Set currentLang to the new language.
-// The LCD's built-in character set is ASCII plus Japanese katakana, so
-// letters such as ä, ö, é or ß won't display; they'd need custom characters
-// made with lcd.createChar() (8 slots at most).
-// To switch language from the settings menu instead, add a menu entry that
-// changes currentLang and save it to EEPROM byte 11.
+// Menu item 5 steps through the languages; the choice is saved to EEPROM.
+// The LCD's built-in character set has ä and ö at their own codes, so write
+// them with AE and OE, e.g. "Pid" AE " # pohjassa" for "Pidä # pohjassa".
+// Other accented letters would need custom characters (lcd.createChar()).
 // ---------------------------------------------------------------------------
 
-enum Lang { LANG_EN, LANG_COUNT };
+#define AE "\xE1" // ä in the LCD's character ROM
+#define OE "\xEF" // ö
+
+enum Lang { LANG_EN, LANG_FI, LANG_COUNT };
 Lang currentLang = LANG_EN;
 
 enum StrId {
@@ -142,6 +144,7 @@ enum StrId {
   STR_ENTER_PIN,
   STR_MENU_LINE0,
   STR_MENU_LINE1,
+  STR_MENU_LINE2, // takes turns with STR_MENU_LINE1
   STR_SET_GAME_TIME,
   STR_SET_POINT_TIME,
   STR_SET_GOAL,
@@ -171,6 +174,7 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "Enter admin PIN:",
     "1Time  2Rate",
     "3Goal 4New #Exit",
+    "5Language #Exit",
     "Game time (min)",
     "Point every (s)",
     "Goal pts (0=off)",
@@ -178,6 +182,33 @@ const char *const STRINGS[LANG_COUNT][STR_COUNT] = {
     "Current: %d",
     "Start new game?",
     "# = yes  * = no"
+  },
+  { // LANG_FI
+    "Punainen",
+    "Keltainen",
+    "Valtaa ja aloita",
+    "* = asetukset",
+    "Piste on vapaa",
+    "Piste: %s",
+    "%s: %d%%",
+    "%s voitti",
+    "Tasapeli!",
+    "Pid" AE " # pohjassa",
+    "B/C/D = tilastot",
+    "B: Hallinta-aika",
+    "C: Valtaukset",
+    "D: Pisin pito",
+    "Anna PIN-koodi:",
+    "1Aika  2Tahti",
+    "3Tavoite 4Uusi",
+    "5Kieli  #Poistu",
+    "Peliaika (min)",
+    "Pistev" AE "li (s)",
+    "Tavoite (0=pois)",
+    "%d-%d #=tallenna",
+    "Nykyinen: %d",
+    "Uusi peli?",
+    "#=kyll" AE "  *=ei"
   }
 };
 
@@ -302,6 +333,7 @@ void saveSettings() {
   for (uint8_t i = 0; i < SETTING_COUNT; i++) {
     EEPROM.put(EEPROM_SETTINGS_ADDR + 2 * i, (uint16_t)settings[i].value);
   }
+  EEPROM.update(EEPROM_LANG_ADDR, (uint8_t)currentLang);
 }
 
 void loadSettings() {
@@ -319,6 +351,9 @@ void loadSettings() {
     EEPROM.get(EEPROM_SETTINGS_ADDR + 2 * i, v);
     s.value = (valid && v >= s.minValue && v <= s.maxValue) ? v : s.defaultValue;
   }
+
+  uint8_t lang = EEPROM.read(EEPROM_LANG_ADDR); // 0xFF on older boards: English
+  currentLang = (valid && lang < LANG_COUNT) ? (Lang)lang : LANG_EN;
 
   if (!valid) saveSettings();
 }
@@ -905,7 +940,7 @@ void render() {
       break;
     case STATE_MENU:
       putLine(0, tr(STR_MENU_LINE0));
-      putLine(1, tr(STR_MENU_LINE1));
+      putLine(1, tr(hintIndex(2) == 0 ? STR_MENU_LINE1 : STR_MENU_LINE2));
       break;
     case STATE_EDIT_SETTING:
       renderEditSetting();
@@ -974,6 +1009,9 @@ void handleKey(char key) {
         enterState(STATE_EDIT_SETTING);
       } else if (key == '1' + SETTING_COUNT) {
         enterState(STATE_CONFIRM_NEW_GAME);
+      } else if (key == '2' + SETTING_COUNT) {
+        currentLang = (Lang)((currentLang + 1) % LANG_COUNT);
+        saveSettings();
       } else if (key == '#' || key == '*') {
         enterState(STATE_SCOREBOARD);
       }
